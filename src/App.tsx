@@ -409,7 +409,7 @@ export default function App() {
     e.preventDefault();
     if (config.accounts !== 'off' && !account && authMode !== 'guest') {
       setAuthError('');
-      const result = await signIn(authMode, { email, password, name });
+      const result = await signIn(authMode, { email, password, name, key: accessKey.trim() });
       if (!result.account) { setAuthError(result.error ?? 'error'); return; }
       setAccount(result.account); setPassword('');
       return enter(result.account.name);

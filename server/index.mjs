@@ -1,6 +1,6 @@
 import http from 'node:http';
-import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
-import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
+import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { copyFile, mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { dirname, extname, join, normalize, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as nodeModule from 'node:module';
@@ -84,8 +84,8 @@ function displayName(value) {
   return typeof value === 'string' ? value.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 40) : '';
 }
 
-export function canConnect(a, b) {
-  return a.status === 'available' && b.status === 'available' && defaultSharesConversationArea(a, b, MEDIA_RADIUS);
+export function canConnect(a, b, sharesArea = defaultSharesConversationArea) {
+  return a.status === 'available' && b.status === 'available' && sharesArea(a, b, MEDIA_RADIUS);
 }
 
 function takeToken(bucket, capacity, perSecond) {
@@ -97,13 +97,15 @@ function takeToken(bucket, capacity, perSecond) {
   return true;
 }
 
+const isLocalName = (hostname) => ['localhost', '127.0.0.1', '[::1]'].includes(hostname);
 /** Browsers must connect from this server's own host, a local development host, or an origin listed in ALLOWED_ORIGINS. */
 function validOrigin(origin, host, allowedOrigins = []) {
   if (!origin) return true; // CLI and test clients have no Origin header.
   try {
     const parsed = new URL(origin);
     if (!['http:', 'https:'].includes(parsed.protocol)) return false;
-    if (['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname)) return true;
+    // Local pages may only talk to a local server; on a public office they are just another foreign origin.
+    if (isLocalName(parsed.hostname) && host && isLocalName(new URL(`http://${host}`).hostname)) return true;
     if (host && parsed.host === host) return true;
     return allowedOrigins.includes(parsed.origin);
   } catch {
@@ -111,11 +113,24 @@ function validOrigin(origin, host, allowedOrigins = []) {
   }
 }
 /** A LiveKit access token (JWT, HS256) for one meeting room; the API secret never leaves the server. */
-function livekitToken({ key, secret, identity, name, room, ttlSeconds = 6 * 3600 }) {
+function livekitToken({ key, secret, identity, name, room, ttlSeconds = 600 }) {
   const encode = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');
   const now = Math.floor(Date.now() / 1000);
   const body = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({ iss: key, sub: identity, name, nbf: now - 10, exp: now + ttlSeconds, video: { room, roomJoin: true, canPublish: true, canSubscribe: true, canPublishData: false } })}`;
   return `${body}.${createHmac('sha256', secret).update(body).digest('base64url')}`;
+}
+/** The workspace slug in `/api/workspaces/<slug>`, or null when it is malformed. */
+const slugFromUrl = (url) => {
+  try { const slug = decodeURIComponent(url.split('?')[0].slice('/api/workspaces/'.length)); return ROOM_SLUG.test(slug) ? slug : null; } catch { return null; }
+};
+/** Dictionaries keyed by client-chosen strings have no prototype, so `__proto__` or `constructor` are ordinary keys. */
+const dictionary = (source) => Object.assign(Object.create(null), source);
+/** Keep a copy of a data file that could not be read, so saving again never destroys the only copy. */
+export async function preserveUnreadable(file, cause) {
+  if (cause.code === 'ENOENT') return;
+  const copy = `${file}.unreadable-${Date.now()}`;
+  try { await copyFile(file, copy); console.error(`Could not read ${file} (${cause.message}). A copy was kept at ${copy}.`); }
+  catch (failure) { throw new Error(`Could not read ${file} (${cause.message}) nor keep a copy (${failure.message}).`); }
 }
 const sameSecret = (given, expected) => {
   if (typeof given !== 'string' || !expected) return false;
@@ -151,9 +166,21 @@ export async function startServer({
   // Media server for meeting rooms (LiveKit). Without it, calls are peer to peer everywhere.
   // New workspaces are furnished as a copy of this office's current design (Vivo by default).
   templateRoom = ROOM_SLUG.test(process.env.WORKSPACE_TEMPLATE ?? '') ? process.env.WORKSPACE_TEMPLATE : 'mi-oficina',
+  // Set to 1 only behind a reverse proxy that sets X-Forwarded-For (Caddy in docker-compose.yml does).
+  trustProxy = process.env.TRUST_PROXY === '1',
   livekit = process.env.LIVEKIT_URL && process.env.LIVEKIT_API_KEY && process.env.LIVEKIT_API_SECRET ? { url: process.env.LIVEKIT_URL, key: process.env.LIVEKIT_API_KEY, secret: process.env.LIVEKIT_API_SECRET } : null,
 } = {}) {
-  const accounts = accountMode === 'off' ? null : createAccounts(dataDir);
+  // The placeholders of .env.example are public: never run with them.
+  for (const [name, value] of Object.entries({ OFFICE_ACCESS_KEY: accessKey, OFFICE_ADMIN_KEY: adminKey, LIVEKIT_API_SECRET: livekit?.secret, ICE_SERVERS: JSON.stringify(iceServers) })) {
+    if (value?.includes('change-me')) throw new Error(`${name} still has its example value. Replace it with a long random one (openssl rand -hex 24).`);
+  }
+  const accounts = accountMode === 'off' ? null : createAccounts(dataDir, preserveUnreadable);
+  const clientIp = (request) => (trustProxy && String(request.headers['x-forwarded-for'] ?? '').split(',').at(-1).trim()) || request.socket.remoteAddress || 'unknown';
+  const rateBucket = (buckets, ip, tokens) => {
+    if (buckets.size > 10_000) for (const [key, value] of buckets) if (Date.now() - value.at > 600_000) buckets.delete(key);
+    const bucket = buckets.get(ip) ?? { tokens, at: Date.now() }; buckets.set(ip, bucket);
+    return bucket;
+  };
   const loginRate = new Map();
   const workspaceRate = new Map();
 
@@ -161,8 +188,8 @@ export async function startServer({
   const workspaceStore = { list: null, write: Promise.resolve() };
   async function loadWorkspaces() {
     if (workspaceStore.list) return workspaceStore.list;
-    try { const saved = JSON.parse(await readFile(join(dataDir, 'workspaces.json'), 'utf8')); workspaceStore.list = saved?.workspaces && typeof saved.workspaces === 'object' ? saved.workspaces : {}; }
-    catch { workspaceStore.list = {}; }
+    try { const saved = JSON.parse(await readFile(join(dataDir, 'workspaces.json'), 'utf8')); workspaceStore.list = dictionary(saved?.workspaces && typeof saved.workspaces === 'object' ? saved.workspaces : {}); }
+    catch (cause) { await preserveUnreadable(join(dataDir, 'workspaces.json'), cause); workspaceStore.list ??= dictionary(); }
     return workspaceStore.list;
   }
   function saveWorkspaces() {
@@ -307,19 +334,29 @@ export async function startServer({
   async function getRoom(slug) {
     if (rooms.has(slug)) {
       const room = rooms.get(slug);
+      room.joining += 1;
       await room.loaded;
       return room;
     }
-    if (rooms.size >= maxRooms) return null;
-    const room = { slug, members: new Map(), channels: DEFAULT_CHANNELS.map((channel) => ({ ...channel })), history: {}, users: {}, events: [], desks: {}, focus: {}, chatWrite: Promise.resolve(), objects: [], overrides: {}, areaNames: {}, interactions: {}, locks: {}, meetingStarts: {}, meetingExtras: {}, lastMeetings: {}, writeQueue: Promise.resolve(), loaded: null };
+    if (rooms.size >= maxRooms) {
+      // Make space by unloading offices nobody is in; everything they keep is already on disk.
+      for (const [other, room] of rooms) {
+        if (room.members.size || room.joining) continue;
+        await room.loaded; await Promise.all([room.writeQueue, room.chatWrite]);
+        if (!room.members.size && !room.joining && !room.unsaved && rooms.get(other) === room) { rooms.delete(other); break; }
+      }
+      if (rooms.has(slug)) return getRoom(slug); // someone else loaded it meanwhile
+      if (rooms.size >= maxRooms) return null;
+    }
+    const room = { slug, joining: 1, unsaved: false, guestKeys: dictionary(), members: new Map(), channels: DEFAULT_CHANNELS.map((channel) => ({ ...channel })), history: dictionary(), users: dictionary(), events: [], desks: {}, focus: {}, chatWrite: Promise.resolve(), objects: [], overrides: dictionary(), areaNames: dictionary(), interactions: dictionary(), locks: {}, meetingStarts: {}, meetingExtras: {}, lastMeetings: {}, writeQueue: Promise.resolve(), loaded: null };
     room.loaded = (async () => {
       room.workspaceName = await workspaceName(slug);
       room.kit = await mapKit((await loadWorkspaces())[slug]?.map);
       try {
         const raw = await readFile(join(dataDir, `${slug}.json`), 'utf8');
-        if (raw.length > 256_000) return;
+        if (raw.length > 16_000_000) throw new Error('file too large');
         const saved = JSON.parse(raw);
-        if (!Array.isArray(saved.objects)) return;
+        if (!Array.isArray(saved.objects)) throw new Error('no object list');
         if (saved.interactions && typeof saved.interactions === 'object') {
           for (const [id, interaction] of Object.entries(saved.interactions).slice(0, 500)) { const clean = cleanInteraction(interaction); if (clean && typeof id === 'string' && id.length <= 64) room.interactions[id] = clean; }
         }
@@ -338,11 +375,11 @@ export async function startServer({
           return [{ id: object.id, kind: object.kind, ...(typeof object.color === 'string' ? { color: object.color } : {}), ...(typeof object.facing === 'string' ? { facing: object.facing } : {}), ...point, ...(object.free === true ? { free: true } : {}) }];
         });
       } catch (cause) {
-        if (cause.code !== 'ENOENT') console.warn(`Could not load objects for room ${slug}: ${cause.message}`);
+        await preserveUnreadable(join(dataDir, `${slug}.json`), cause);
       }
       try {
         const raw = await readFile(join(dataDir, `${slug}.chat.json`), 'utf8');
-        if (raw.length > 4_000_000) return;
+        if (raw.length > 256_000_000) throw new Error('file too large');
         const saved = JSON.parse(raw);
         if (Array.isArray(saved.channels)) for (const channel of saved.channels.slice(0, MAX_CHANNELS)) {
           const id = channelSlug(channel?.id);
@@ -351,6 +388,7 @@ export async function startServer({
         if (saved.users && typeof saved.users === 'object') for (const [userId, user] of Object.entries(saved.users).slice(0, 500)) {
           if (USER_ID.test(userId) && displayName(user?.name)) room.users[userId] = { name: displayName(user.name), color: COLOR.test(user.color) ? user.color : '#7968e6' };
         }
+        if (saved.guestKeys && typeof saved.guestKeys === 'object') for (const [userId, hash] of Object.entries(saved.guestKeys)) if (USER_ID.test(userId) && /^[0-9a-f]{64}$/.test(hash)) room.guestKeys[userId] = hash;
         if (saved.history && typeof saved.history === 'object') for (const [key, messages] of Object.entries(saved.history).slice(0, 1000)) {
           if (!Array.isArray(messages) || !(room.channels.some((channel) => channel.id === key) || /^dm:[A-Za-z0-9_-]{8,64}:[A-Za-z0-9_-]{8,64}$/.test(key))) continue;
           room.history[key] = messages.slice(-MAX_HISTORY).filter((message) => message && typeof message.text === 'string' && typeof message.id === 'string').map((message) => ({
@@ -359,7 +397,7 @@ export async function startServer({
           }));
         }
       } catch (cause) {
-        if (cause.code !== 'ENOENT') console.warn(`Could not load chat for room ${slug}: ${cause.message}`);
+        await preserveUnreadable(join(dataDir, `${slug}.chat.json`), cause);
       }
       try {
         const saved = JSON.parse(await readFile(join(dataDir, `${slug}.calendar.json`), 'utf8'));
@@ -369,13 +407,13 @@ export async function startServer({
           return [{ id: event.id, title: cleanText(event.title, 120), description: cleanText(event.description, 1000), start, end, areaId: typeof event.areaId === 'string' && room.kit.meetingRoom(event.areaId) ? event.areaId : null, organizer: displayName(event.organizer) || 'Invitado', organizerId: String(event.organizerId ?? '') }];
         });
       } catch (cause) {
-        if (cause.code !== 'ENOENT') console.warn(`Could not load calendar for room ${slug}: ${cause.message}`);
+        await preserveUnreadable(join(dataDir, `${slug}.calendar.json`), cause);
       }
       try {
         const saved = JSON.parse(await readFile(join(dataDir, `${slug}.desks.json`), 'utf8'));
         for (const [areaId, userId] of Object.entries(saved.desks ?? {})) if (room.kit.DESK_IDS.has(areaId) && typeof userId === 'string' && USER_ID.test(userId)) room.desks[areaId] = userId;
       } catch (cause) {
-        if (cause.code !== 'ENOENT') console.warn(`Could not load desks for room ${slug}: ${cause.message}`);
+        await preserveUnreadable(join(dataDir, `${slug}.desks.json`), cause);
       }
     })();
     rooms.set(slug, room);
@@ -392,20 +430,24 @@ export async function startServer({
       await writeFile(temporary, snapshot, { mode: 0o600 });
       await rename(temporary, destination);
     }).catch((cause) => {
+      room.unsaved = true;
       console.error(`Could not save objects for room ${room.slug}: ${cause.message}`);
       error(socket, 'persistence_failed', 'The change is visible, but could not be saved to disk.');
     });
   }
 
   function persistChat(room) {
-    const snapshot = JSON.stringify({ version: 1, channels: room.channels, users: room.users, history: room.history });
+    if (room.chatQueued) return; // the write already waiting will include this change
+    room.chatQueued = true;
     room.chatWrite = room.chatWrite.then(async () => {
+      room.chatQueued = false;
+      const snapshot = JSON.stringify({ version: 1, channels: room.channels, users: room.users, guestKeys: room.guestKeys, history: room.history });
       await mkdir(dataDir, { recursive: true });
       const destination = join(dataDir, `${room.slug}.chat.json`);
       const temporary = `${destination}.${randomUUID()}.tmp`;
       await writeFile(temporary, snapshot, { mode: 0o600 });
       await rename(temporary, destination);
-    }).catch((cause) => console.error(`Could not save chat for room ${room.slug}: ${cause.message}`));
+    }).catch((cause) => { room.unsaved = true; console.error(`Could not save chat for room ${room.slug}: ${cause.message}`); });
   }
   function persistDesks(room) {
     const snapshot = JSON.stringify({ version: 1, desks: room.desks });
@@ -415,7 +457,7 @@ export async function startServer({
       const temporary = `${destination}.${randomUUID()}.tmp`;
       await writeFile(temporary, snapshot, { mode: 0o600 });
       await rename(temporary, destination);
-    }).catch((cause) => console.error(`Could not save desks for room ${room.slug}: ${cause.message}`));
+    }).catch((cause) => { room.unsaved = true; console.error(`Could not save desks for room ${room.slug}: ${cause.message}`); });
   }
   function persistEvents(room) {
     const snapshot = JSON.stringify({ version: 1, events: room.events });
@@ -425,49 +467,86 @@ export async function startServer({
       const temporary = `${destination}.${randomUUID()}.tmp`;
       await writeFile(temporary, snapshot, { mode: 0o600 });
       await rename(temporary, destination);
-    }).catch((cause) => console.error(`Could not save calendar for room ${room.slug}: ${cause.message}`));
+    }).catch((cause) => { room.unsaved = true; console.error(`Could not save calendar for room ${room.slug}: ${cause.message}`); });
   }
   /** The history a member may read: every channel, plus direct messages that include them. */
   const visibleHistory = (room, userId) => Object.entries(room.history).filter(([key]) => !key.startsWith('dm:') || key.split(':').slice(1).includes(userId)).flatMap(([, messages]) => messages).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  /** Everyone sees user ids, so an id alone proves nothing. Accounts prove theirs with a session; guests with a secret
+      only their browser knows, tied to the id the first time it is used. Anyone else gets a new identity. */
+  function identify(room, payload, account, fallback) {
+    if (account) return `acct-${account.id}`;
+    const wanted = payload.userId;
+    if (typeof wanted !== 'string' || !USER_ID.test(wanted) || wanted.startsWith('acct-')) return fallback;
+    const hash = typeof payload.userSecret === 'string' && payload.userSecret.length >= 32 && payload.userSecret.length <= 200 ? createHash('sha256').update(payload.userSecret).digest('hex') : null;
+    const known = room.guestKeys[wanted];
+    if (known) return hash && sameSecret(hash, known) ? wanted : fallback;
+    if (hash) room.guestKeys[wanted] = hash;
+    return wanted;
+  }
   const directory = (room) => Object.entries(room.users).map(([userId, user]) => ({ userId, ...user }));
 
   // Large headers (many cookies on localhost) are accepted instead of answering HTTP 431.
+  const connectSources = livekit ? [...new Set([new URL(livekit.url).origin, new URL(livekit.url.replace(/^ws/, 'http')).origin, livekit.url.replace(/^(wss?:\/\/[^/]+).*$/, '$1')])].filter((origin) => origin !== 'null').join(' ') : '';
+  const security = {
+    'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'same-origin', 'X-Frame-Options': 'DENY',
+    'Permissions-Policy': 'camera=(self), microphone=(self), display-capture=(self), geolocation=()',
+    // Objects may open any website in a sandboxed frame; scripts only ever come from this server.
+    'Content-Security-Policy': `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self' ${connectSources}; frame-src http: https:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`,
+  };
+  /** Reads a small JSON body and answers 500 if the handler fails, so no request can bring the process down. */
+  const withBody = (request, reply, handle) => {
+    let body = '';
+    request.on('data', (chunk) => { body += chunk; if (body.length > 4096) request.destroy(); });
+    request.on('error', () => {});
+    request.on('end', async () => {
+      try {
+        let payload; try { payload = JSON.parse(body || '{}'); } catch { return reply(400, { error: 'invalid_json' }); }
+        if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return reply(400, { error: 'invalid_json' });
+        await handle(payload);
+      } catch (cause) { console.error(`Request failed: ${cause.message}`); reply(500, { error: 'internal_error' }); }
+    });
+  };
+  /** Workspace requests need what entering the office needs: the invite key and, when accounts are required, a session. */
+  async function mayEnter(request, payload = {}) {
+    if (accessKey) {
+      const given = payload.key || request.headers['x-office-key'] || new URL(request.url, 'http://localhost').searchParams.get('key') || '';
+      if (!sameSecret(String(given), accessKey)) return false;
+    }
+    return accountMode !== 'required' || !!(await accounts.session(request.headers['x-office-session']));
+  }
   const server = http.createServer({ maxHeaderSize: 64 * 1024 }, (request, response) => {
     if (request.method === 'GET' && request.url === '/health') {
       response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       response.end(JSON.stringify({ ok: true, service: 'open-office', rooms: rooms.size, participants: [...rooms.values()].reduce((sum, room) => sum + room.members.size, 0) }));
       return;
     }
-    const security = { 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'same-origin', 'X-Frame-Options': 'SAMEORIGIN' };
     if (request.method === 'GET' && request.url === '/config') {
       response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...security });
-      response.end(JSON.stringify({ accessRequired: !!accessKey, editPolicy, iceServers, accounts: accountMode, sfu: !!livekit }));
+      response.end(JSON.stringify({ accessRequired: !!accessKey, editPolicy, iceServers: accessKey || accountMode === 'required' ? [] : iceServers, accounts: accountMode, sfu: !!livekit })); // relay credentials reach members in `welcome`
       return;
     }
     if (request.url === '/api/workspaces' || request.url?.startsWith('/api/workspaces/')) {
       const reply = (status, body) => { response.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...security }); response.end(JSON.stringify(body)); };
       if (request.method === 'GET' && request.url.split('?')[0] === '/api/workspaces') {
         // Every workspace on this server, so the whole team sees the same list (with the invite key when one is set).
-        const key = new URL(request.url, 'http://localhost').searchParams.get('key') ?? '';
-        if (accessKey && !sameSecret(key, accessKey)) return reply(403, { error: 'access_denied' });
-        void loadWorkspaces().then((list) => {
+        void (async () => {
+          if (!await mayEnter(request)) return reply(403, { error: 'access_denied' });
+          const list = await loadWorkspaces();
           const slugs = new Set([templateRoom, ...Object.keys(list)]);
           reply(200, { workspaces: [...slugs].map((slug) => ({ slug, name: list[slug]?.name ?? defaultWorkspaceName(slug), map: list[slug]?.map ?? 'vivo', createdAt: list[slug]?.createdAt ?? null, online: rooms.get(slug)?.members.size ?? 0, main: slug === templateRoom })) });
-        });
+        })().catch((cause) => { console.error(`Could not list workspaces: ${cause.message}`); reply(500, { error: 'internal_error' }); });
         return;
       }
       if (request.method === 'DELETE' && request.url.startsWith('/api/workspaces/')) {
         if (!validOrigin(request.headers.origin, request.headers.host, allowedOrigins)) return reply(403, { error: 'forbidden' });
-        let body = '';
-        request.on('data', (chunk) => { body += chunk; if (body.length > 4096) request.destroy(); });
-        request.on('end', async () => {
-          let payload; try { payload = JSON.parse(body || '{}'); } catch { return reply(400, { error: 'invalid_json' }); }
-          const slug = decodeURIComponent(request.url.slice('/api/workspaces/'.length));
-          if (!ROOM_SLUG.test(slug)) return reply(400, { error: 'invalid_workspace' });
+        if (!takeToken(rateBucket(workspaceRate, clientIp(request), 5), 5, 0.05)) return reply(429, { error: 'too_many_attempts' });
+        withBody(request, reply, async (payload) => {
+          const slug = slugFromUrl(request.url);
+          if (!slug) return reply(400, { error: 'invalid_workspace' });
           if (slug === templateRoom) return reply(400, { error: 'main_workspace' });
-          if (accessKey && !sameSecret(String(payload.key ?? ''), accessKey)) return reply(403, { error: 'access_denied' });
+          if (!await mayEnter(request, payload)) return reply(403, { error: 'access_denied' });
           if (editPolicy === 'admins' && !(adminKey && sameSecret(String(payload.admin ?? ''), adminKey))) return reply(403, { error: 'forbidden' });
-          if ((rooms.get(slug)?.members.size ?? 0) > 0) return reply(409, { error: 'occupied' });
+          if ((rooms.get(slug)?.members.size ?? 0) > 0 || rooms.get(slug)?.joining) return reply(409, { error: 'occupied' });
           const list = await loadWorkspaces();
           if (!list[slug]) return reply(404, { error: 'not_found' });
           delete list[slug]; await saveWorkspaces();
@@ -479,27 +558,26 @@ export async function startServer({
         return;
       }
       if (request.method === 'GET' && request.url.startsWith('/api/workspaces/')) {
-        const slug = decodeURIComponent(request.url.slice('/api/workspaces/'.length));
-        if (!ROOM_SLUG.test(slug)) return reply(400, { error: 'invalid_workspace' });
-        void loadWorkspaces().then((list) => reply(200, { slug, name: list[slug]?.name ?? defaultWorkspaceName(slug), template: list[slug]?.template ?? 'office', map: list[slug]?.map ?? 'vivo' }));
+        const slug = slugFromUrl(request.url);
+        if (!slug) return reply(400, { error: 'invalid_workspace' });
+        // The entrance needs the map before anyone types a key; names are for people who may enter.
+        void (async () => {
+          const list = await loadWorkspaces(), allowed = await mayEnter(request);
+          reply(200, { slug, ...(allowed ? { name: list[slug]?.name ?? defaultWorkspaceName(slug) } : {}), template: list[slug]?.template ?? 'office', map: list[slug]?.map ?? 'vivo' });
+        })().catch((cause) => { console.error(`Could not read workspace: ${cause.message}`); reply(500, { error: 'internal_error' }); });
         return;
       }
       const renaming = request.method === 'PATCH' && request.url.startsWith('/api/workspaces/');
       if ((!renaming && (request.method !== 'POST' || request.url !== '/api/workspaces')) || !validOrigin(request.headers.origin, request.headers.host, allowedOrigins)) return reply(403, { error: 'forbidden' });
-      const ip = request.socket.remoteAddress ?? 'unknown';
-      const bucket = workspaceRate.get(ip) ?? { tokens: 5, at: Date.now() }; workspaceRate.set(ip, bucket);
-      if (!takeToken(bucket, 5, 0.05)) return reply(429, { error: 'too_many_attempts' });
-      let body = '';
-      request.on('data', (chunk) => { body += chunk; if (body.length > 4096) request.destroy(); });
-      request.on('end', async () => {
-        let payload; try { payload = JSON.parse(body || '{}'); } catch { return reply(400, { error: 'invalid_json' }); }
-        if (accessKey && !sameSecret(String(payload.key ?? ''), accessKey)) return reply(403, { error: 'access_denied' });
+      if (!takeToken(rateBucket(workspaceRate, clientIp(request), 5), 5, 0.05)) return reply(429, { error: 'too_many_attempts' });
+      withBody(request, reply, async (payload) => {
+        if (!await mayEnter(request, payload)) return reply(403, { error: 'access_denied' });
         const name = cleanText(payload.name, 60);
         if (!name || name.length < 2) return reply(400, { error: 'invalid_name' });
         if (renaming) {
           // Renaming follows the decorating rule: anyone, or only admins (with the admin key) when the office restricts it.
-          const slug = decodeURIComponent(request.url.slice('/api/workspaces/'.length));
-          if (!ROOM_SLUG.test(slug)) return reply(400, { error: 'invalid_workspace' });
+          const slug = slugFromUrl(request.url);
+          if (!slug) return reply(400, { error: 'invalid_workspace' });
           if (editPolicy === 'admins' && !(adminKey && sameSecret(String(payload.admin ?? ''), adminKey))) return reply(403, { error: 'forbidden' });
           const list = await loadWorkspaces();
           list[slug] = { ...(list[slug] ?? { template: 'office', createdAt: new Date().toISOString() }), name };
@@ -518,14 +596,9 @@ export async function startServer({
     if (request.url?.startsWith('/api/') && accounts) {
       const reply = (status, body) => { response.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...security }); response.end(JSON.stringify(body)); };
       if (request.method !== 'POST' || !validOrigin(request.headers.origin, request.headers.host, allowedOrigins)) return reply(403, { error: 'forbidden' });
-      const ip = request.socket.remoteAddress ?? 'unknown';
-      const bucket = loginRate.get(ip) ?? { tokens: 10, at: Date.now() }; loginRate.set(ip, bucket);
-      if (!takeToken(bucket, 10, 0.2)) return reply(429, { error: 'too_many_attempts' });
-      let body = '';
-      request.on('data', (chunk) => { body += chunk; if (body.length > 4096) request.destroy(); });
-      request.on('end', async () => {
-        let payload; try { payload = JSON.parse(body || '{}'); } catch { return reply(400, { error: 'invalid_json' }); }
-        if (request.url === '/api/register') { const result = await accounts.register(payload); return reply(result.error ? 400 : 200, result); }
+      if (!takeToken(rateBucket(loginRate, clientIp(request), 10), 10, 0.2)) return reply(429, { error: 'too_many_attempts' });
+      withBody(request, reply, async (payload) => {
+        if (request.url === '/api/register') { if (accessKey && !sameSecret(payload.key, accessKey)) return reply(403, { error: 'access_denied' }); const result = await accounts.register(payload); return reply(result.error ? 400 : 200, result); }
         if (request.url === '/api/login') { const result = await accounts.login(payload); return reply(result.error ? 401 : 200, result); }
         if (request.url === '/api/logout') { await accounts.logout(payload.token); return reply(200, { ok: true }); }
         if (request.url === '/api/me') { const user = await accounts.session(payload.token); return reply(user ? 200 : 401, user ? { user } : { error: 'invalid_session' }); }
@@ -594,12 +667,13 @@ export async function startServer({
         if (accountMode === 'required' && !account) { error(socket, 'login_required', 'Sign in to enter this office.'); socket.close(1008, 'Login required'); return; }
         const room = await getRoom(slug);
         if (!room) return error(socket, 'server_full', 'No rooms are currently available.');
+        room.joining -= 1; // nothing below waits, so the room cannot be unloaded before the person is in it
         if (socket.readyState !== WebSocket.OPEN) return;
         if (room.members.size >= maxParticipants) return error(socket, 'room_full', 'This room is full.');
         clearTimeout(joinTimeout);
         client.room = room;
         const participantId = randomUUID();
-        client.participant = { id: participantId, userId: account ? `acct-${account.id}` : typeof payload.userId === 'string' && USER_ID.test(payload.userId) ? payload.userId : participantId, name: displayName(payload.name) || account?.name || 'Invitado', color: typeof payload.color === 'string' && COLOR.test(payload.color) ? payload.color : '#7968e6', x: room.kit.SPAWN.x, y: room.kit.SPAWN.y, facing: 'south', status: 'available', mic: false, camera: false, screen: false };
+        client.participant = { id: participantId, userId: identify(room, payload, account, participantId), name: displayName(payload.name) || account?.name || 'Invitado', color: typeof payload.color === 'string' && COLOR.test(payload.color) ? payload.color : '#7968e6', x: room.kit.SPAWN.x, y: room.kit.SPAWN.y, facing: 'south', status: 'available', mic: false, camera: false, screen: false };
         const look = sanitizeLook(payload.avatar); if (look) client.participant.avatar = look;
         client.participant.role = adminKey && sameSecret(payload.adminKey, adminKey) ? 'admin' : 'member';
         if (account) client.participant.verified = true;
@@ -607,7 +681,7 @@ export async function startServer({
         room.members.set(client.participant.id, client);
         broadcast(room, { type: 'users', users: directory(room) }, (other) => other.id !== client.participant.id);
         persistChat(room);
-        send(socket, { type: 'welcome', id: client.participant.id, userId: client.participant.userId, role: client.participant.role, editPolicy, participants: participants(room), meetings: meetings(room), channels: room.channels, users: directory(room), events: room.events, messages: visibleHistory(room, client.participant.userId), objects: room.objects, overrides: room.overrides, areaNames: room.areaNames, interactions: room.interactions , desks: room.desks , workspace: { slug: room.slug, name: room.workspaceName } });
+        send(socket, { type: 'welcome', id: client.participant.id, userId: client.participant.userId, role: client.participant.role, editPolicy, iceServers, participants: participants(room), meetings: meetings(room), channels: room.channels, users: directory(room), events: room.events, messages: visibleHistory(room, client.participant.userId), objects: room.objects, overrides: room.overrides, areaNames: room.areaNames, interactions: room.interactions , desks: room.desks , workspace: { slug: room.slug, name: room.workspaceName } });
         broadcastParticipants(room);
         return;
       }
@@ -772,6 +846,7 @@ export async function startServer({
         }
         case 'media:token': {
           const area = room.kit.meetingRoomOf(participant);
+          if (!takeToken(client.editRate, 12, 1.2)) return error(socket, 'edit_rate_limit', 'Wait a moment before asking again.');
           if (!livekit || !area) return error(socket, 'sfu_unavailable', 'The media server is only used inside meeting rooms.');
           const roomName = `${room.slug}--${area.id}`;
           send(socket, { type: 'media:token', url: livekit.url, room: roomName, areaId: area.id, token: livekitToken({ key: livekit.key, secret: livekit.secret, identity: participant.id, name: participant.name, room: roomName }) });
@@ -919,6 +994,7 @@ export async function startServer({
         }
         case 'object:interaction': {
           if (!canEdit(participant)) return error(socket, 'forbidden', 'Only office admins can change this.');
+          if (!takeToken(client.editRate, 12, 1.2)) return error(socket, 'edit_rate_limit', 'Wait a moment before editing again.');
           if (typeof payload.id !== 'string' || !(room.kit.isBaseObjectId(payload.id) || room.objects.some((object) => object.id === payload.id))) return error(socket, 'invalid_object', 'Unknown object.');
           if (payload.interaction === null) delete room.interactions[payload.id];
           else { const clean = cleanInteraction(payload.interaction); if (!clean) return error(socket, 'invalid_object', 'Give a valid website address or a note.'); room.interactions[payload.id] = clean; }
@@ -960,7 +1036,7 @@ export async function startServer({
         case 'signal': {
           if (typeof payload.to !== 'string' || !payload.data || typeof payload.data !== 'object' || Array.isArray(payload.data)) return error(socket, 'invalid_signal', 'A target and signal object are required.');
           const target = room.members.get(payload.to);
-          if (!target || target === client || !canConnect(participant, target.participant)) return error(socket, 'peer_unavailable', 'This participant is outside your conversation area.');
+          if (!target || target === client || !canConnect(participant, target.participant, room.kit.sharesConversationArea)) return error(socket, 'peer_unavailable', 'This participant is outside your conversation area.');
           send(target.socket, { type: 'signal', from: participant.id, data: payload.data });
           break;
         }

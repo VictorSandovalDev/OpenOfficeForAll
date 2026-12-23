@@ -9,11 +9,12 @@ const SESSION_DAYS = 30;
 const EMAIL = /^[^\s@]{1,64}@[^\s@]{1,190}\.[^\s@]{2,}$/;
 const hashToken = (token) => createHash('sha256').update(token).digest('hex');
 
-export function createAccounts(dataDir) {
+export function createAccounts(dataDir, preserveUnreadable = async () => {}) {
   const file = join(dataDir, 'accounts.json');
   let state = { users: {}, sessions: {} };
   let writing = Promise.resolve();
-  const loaded = readFile(file, 'utf8').then((raw) => { const saved = JSON.parse(raw); if (saved && typeof saved === 'object') state = { users: saved.users ?? {}, sessions: saved.sessions ?? {} }; }).catch(() => {});
+  const loaded = readFile(file, 'utf8').then((raw) => { const saved = JSON.parse(raw); if (saved && typeof saved === 'object') state = { users: saved.users ?? {}, sessions: saved.sessions ?? {} }; }).catch((cause) => preserveUnreadable(file, cause)); // never overwrite accounts that could not be read
+  loaded.catch((cause) => console.error(cause.message)); // each request waits for `loaded` and fails too
   const persist = () => {
     const snapshot = JSON.stringify(state);
     writing = writing.then(async () => {
@@ -45,6 +46,7 @@ export function createAccounts(dataDir) {
       if (Object.values(state.users).some((user) => user.email === address)) return { error: 'email_taken' };
       const salt = randomBytes(16).toString('hex');
       const hash = (await scrypt(password, salt, 64)).toString('hex');
+      if (Object.values(state.users).some((user) => user.email === address)) return { error: 'email_taken' }; // registered while hashing
       const user = { id: randomUUID(), email: address, name: displayName, salt, hash, createdAt: new Date().toISOString() };
       state.users[user.id] = user;
       return issue(user);
