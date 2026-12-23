@@ -1,5 +1,7 @@
 # Comparación directa con Gather 2.0
 
+> Nota: las capturas, los sprites y los datos de referencia que se citan aquí ya no forman parte del repositorio.
+
 Comparación inicial: 26 de octubre de 2026. Ampliada mediante inspección los días 26 y 27.
 
 Referencia inspeccionada: aplicación instalada `/Applications/GatherV2.app`, espacio «Vivo» facilitado por el usuario. Comparación contra la aplicación local `http://127.0.0.1:5173/`.
