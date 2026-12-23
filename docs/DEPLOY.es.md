@@ -46,9 +46,10 @@ Esta guía pone tu oficina en internet con HTTPS, clave de invitación, decoraci
 | `EDIT_POLICY` | `admins` o `everyone`. Es `admins` por defecto cuando hay clave de administrador. |
 | `ICE_SERVERS` | Lista JSON de servidores STUN/TURN que reciben los navegadores. |
 | `ALLOWED_ORIGINS` | Orígenes adicionales que pueden abrir el WebSocket. El dominio propio siempre está permitido. |
+| `TRUST_PROXY` | Ponlo en `1` solo detrás de un proxy que envíe `X-Forwarded-For` (Docker Compose ya lo hace). Sin él, todos los visitantes comparten el límite de intentos. |
 | `HOST`, `PORT` | Dirección de escucha del proceso Node (`0.0.0.0:3001` en Docker). |
 | `SERVE_CLIENT` | Ponlo en `false` si otro servidor web aloja el cliente compilado. |
-| `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` | Servidor de medios para las salas de reunión. Con él, una reunión de 20 personas necesita una conexión por persona en vez de 19. Apunta un subdominio `livekit.` al servidor y mantén la clave igual que en `deploy/livekit.yaml`. |
+| `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` | Servidor de medios para las salas de reunión. Con él, una reunión de 20 personas necesita una conexión por persona en vez de 19. Apunta un subdominio `livekit.` al servidor. |
 | `WORKSPACE_TEMPLATE` | Oficina cuyo diseño actual copian los espacios nuevos (por defecto `mi-oficina`, Vivo). |
 | `ACCOUNTS` | `off` (solo nombres, por defecto), `optional` (cuentas o invitados) o `required` (correo y contraseña para entrar). Las contraseñas se guardan con scrypt; las sesiones duran 30 días. |
 
@@ -66,5 +67,6 @@ Pon cualquier proxy inverso con HTTPS delante del puerto 3001 y reenvía las con
 ## Notas de seguridad
 
 - La clave de invitación protege la oficina; cualquiera con el enlace puede entrar, así que cámbiala si se filtra (modifica `OFFICE_ACCESS_KEY` y reinicia).
-- Las identidades son nombres que elige cada persona y se recuerdan por navegador. Todavía no hay contraseñas ni cuentas.
+- Sin cuentas, cada persona elige su nombre y su navegador guarda un secreto que protege su identidad y sus mensajes directos. Nada impide que dos invitados usen el mismo nombre; con `ACCOUNTS=required` cada identidad exige contraseña.
+- El servidor no arranca con los valores `change-me` del ejemplo.
 - Las llamadas por cercanía son entre pares. Las salas de reunión usan el servidor de medios LiveKit cuando está configurado, lo que mantiene fluidas las reuniones grandes.

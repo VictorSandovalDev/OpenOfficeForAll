@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { setIceServers } from './config';
 import type { Interaction, CalendarEvent, Channel, ChatMessage, DirectoryUser, FocusRoom, Meetings, OfficeObject, Participant, Signal } from './types';
 
 /** A stable identity per browser and name, so direct messages and unread markers survive reconnections
@@ -12,6 +13,15 @@ function browserUserId(name: string) {
     localStorage.setItem('office-user-ids', JSON.stringify(ids));
     return ids[key];
   } catch { return crypto.randomUUID(); }
+}
+/** Proof that a guest id belongs to this browser: others see the id, never this secret. */
+function browserUserSecret(userId: string) {
+  const fresh = () => crypto.randomUUID() + crypto.randomUUID();
+  try {
+    const secrets: Record<string, string> = JSON.parse(localStorage.getItem('office-user-secrets') || '{}');
+    if (!secrets[userId]) { secrets[userId] = fresh(); localStorage.setItem('office-user-secrets', JSON.stringify(secrets)); }
+    return secrets[userId];
+  } catch { return fresh(); }
 }
 export function useOffice(room: string, profile: {name: string;color: string;avatar?: unknown;accessKey?: string;adminKey?: string;sessionToken?: string} | null) {
   const socket = useRef<WebSocket | null>(null);
@@ -35,7 +45,10 @@ export function useOffice(room: string, profile: {name: string;color: string;ava
   const [focusClosed,setFocusClosed] = useState<{areaId:string;at:number}|null>(null);
   const [admitted,setAdmitted] = useState<{areaId:string;by:string;at:number}|null>(null);
   const [workspace,setWorkspace] = useState<{slug:string;name:string}|null>(null);
-  const userId = useMemo(() => browserUserId(profile?.name ?? ''), [profile?.name]);
+  const browserId = useMemo(() => browserUserId(profile?.name ?? ''), [profile?.name]);
+  // The server has the last word: accounts have their own id, and an id that is not ours is replaced.
+  const [assignedId,setAssignedId] = useState<string|null>(null);
+  const userId = assignedId ?? browserId;
   const [createdChannel,setCreatedChannel] = useState<{id:string;nonce:number}|null>(null);
   const [messages,setMessages] = useState<ChatMessage[]>([]);
   const [objects,setObjects] = useState<OfficeObject[]>([]);
@@ -44,7 +57,7 @@ export function useOffice(room: string, profile: {name: string;color: string;ava
   const [error,setError] = useState('');
   const profileRef = useRef(profile); profileRef.current=profile;
   const selfRef = useRef<string|null>(null);
-  const userIdRef = useRef(userId); userIdRef.current = userId;
+  const browserIdRef = useRef(browserId); browserIdRef.current = browserId;
   const enabled=!!profile;
   useEffect(()=>{
     if(!enabled) {setConnection('idle');setSelfId(null);setParticipants([]); return;}
@@ -54,10 +67,10 @@ export function useOffice(room: string, profile: {name: string;color: string;ava
       setConnection('connecting');
       const ws=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/ws?room=${encodeURIComponent(room)}`);
       socket.current=ws;
-      ws.onopen=()=>{retries=0;ws.send(JSON.stringify({type:'join',...profileRef.current,userId:userIdRef.current}));};
+      ws.onopen=()=>{retries=0;ws.send(JSON.stringify({type:'join',...profileRef.current,userId:browserIdRef.current,userSecret:browserUserSecret(browserIdRef.current)}));};
       ws.onmessage=(event)=>{
         let data;try {data=JSON.parse(event.data);}catch{return;}
-        if(data.type==='welcome'){selfRef.current=data.id;setSelfId(data.id);setRole(data.role==='admin'?'admin':'member');setAccessDenied(false);setLoginRequired(false);if(data.workspace)setWorkspace(data.workspace);setDesks(data.desks??{});setParticipants(data.participants);setMeetings(data.meetings??{});setAreaNames(data.areaNames??{});setChannels(data.channels??[]);setUsers(data.users??[]);setEvents(data.events??[]);setInteractions(data.interactions??{});setMessages(data.messages);setObjects(data.objects);setOverrides(data.overrides??{});setConnection('online');setError('');}
+        if(data.type==='welcome'){selfRef.current=data.id;setIceServers(data.iceServers??[]);setAssignedId(data.userId??null);setSelfId(data.id);setRole(data.role==='admin'?'admin':'member');setAccessDenied(false);setLoginRequired(false);if(data.workspace)setWorkspace(data.workspace);setDesks(data.desks??{});setParticipants(data.participants);setMeetings(data.meetings??{});setAreaNames(data.areaNames??{});setChannels(data.channels??[]);setUsers(data.users??[]);setEvents(data.events??[]);setInteractions(data.interactions??{});setMessages(data.messages);setObjects(data.objects);setOverrides(data.overrides??{});setConnection('online');setError('');}
         if(data.type==='participants'){setParticipants(data.participants);if(data.meetings)setMeetings(data.meetings);setFocusRooms(data.focusRooms??{});}
         if(data.type==='focus:knock')setKnocks(list=>[...list.filter(k=>k.from.id!==data.from.id),{areaId:data.areaId,from:data.from,at:Date.now()}]);
         if(data.type==='focus:admitted')setAdmitted({areaId:data.areaId,by:data.by,at:Date.now()});

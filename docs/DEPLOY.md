@@ -46,9 +46,10 @@ This guide puts your office on the internet with HTTPS, an invite key, admin-onl
 | `EDIT_POLICY` | `admins` or `everyone`. Defaults to `admins` when an admin key is set. |
 | `ICE_SERVERS` | JSON list of STUN/TURN servers sent to browsers at runtime. |
 | `ALLOWED_ORIGINS` | Extra origins allowed to open the WebSocket. The office's own domain is always allowed. |
+| `TRUST_PROXY` | Set to `1` only behind a proxy that sends `X-Forwarded-For` (Docker Compose already does). Without it, all visitors share one attempt limit. |
 | `HOST`, `PORT` | Listening address of the Node process (`0.0.0.0:3001` in Docker). |
 | `SERVE_CLIENT` | Set to `false` if another web server hosts the built client. |
-| `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` | Media server for meeting rooms. With it, a meeting of 20 people needs one connection per person instead of 19. Point a `livekit.` subdomain to the server and keep the key in `deploy/livekit.yaml` in sync. |
+| `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` | Media server for meeting rooms. With it, a meeting of 20 people needs one connection per person instead of 19. Point a `livekit.` subdomain to the server. |
 | `WORKSPACE_TEMPLATE` | Office whose current design new workspaces copy (default `mi-oficina`, Vivo). |
 | `ACCOUNTS` | `off` (names only, default), `optional` (accounts or guests) or `required` (e-mail and password to enter). Passwords are hashed with scrypt; sessions last 30 days. |
 
@@ -66,5 +67,6 @@ Put any HTTPS reverse proxy in front of port 3001 and forward WebSocket upgrades
 ## Security notes
 
 - The invite key protects the office; anyone with the link can enter, so rotate the key if it leaks (change `OFFICE_ACCESS_KEY` and restart).
-- Identities are names chosen by each person, remembered per browser. There are no passwords or accounts yet.
+- Without accounts, people choose their own name and their browser keeps a secret that protects their identity and direct messages. Two guests may still use the same name; with `ACCOUNTS=required` every identity needs a password.
+- The server refuses to start with the `change-me` values of the example.
 - Proximity calls are peer to peer. Meeting rooms use the LiveKit media server when it is configured, which keeps large meetings smooth.

@@ -6,3 +6,4 @@ server/data
 docs/screenshots
 *.log
 .env
+.env.*

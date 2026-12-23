@@ -3,6 +3,8 @@
 export type OfficeConfig = { accessRequired: boolean; editPolicy: 'everyone' | 'admins'; iceServers: RTCIceServer[]; accounts: 'off' | 'optional' | 'required'; sfu?: boolean };
 let current: OfficeConfig = { accessRequired: false, editPolicy: 'everyone', iceServers: [], accounts: 'off', sfu: false };
 export const officeConfig = () => current;
+/** STUN/TURN servers arrive once the server has let this person in. */
+export const setIceServers = (iceServers: RTCIceServer[]) => { current = { ...current, iceServers }; };
 export async function loadConfig(): Promise<OfficeConfig> {
   try { const response = await fetch('/config', { cache: 'no-store' }); if (response.ok) current = { ...current, ...(await response.json()) }; } catch { /* development without the server: defaults */ }
   return current;
@@ -33,7 +35,7 @@ export async function currentAccount(): Promise<Account | null> {
   const { ok, data } = await post('/api/me', { token }); if (!ok) { setSession(''); return null; }
   return data.user as Account;
 }
-export async function signIn(kind: 'login' | 'register', form: { email: string; password: string; name?: string }): Promise<{ account?: Account; error?: string }> {
+export async function signIn(kind: 'login' | 'register', form: { email: string; password: string; name?: string; key?: string }): Promise<{ account?: Account; error?: string }> {
   const { ok, data } = await post(kind === 'login' ? '/api/login' : '/api/register', form);
   if (!ok) return { error: data.error ?? 'error' };
   setSession(data.token); return { account: data.user };
